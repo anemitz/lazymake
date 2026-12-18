@@ -101,12 +101,64 @@ STATICLIB_OUTPUTS := $(foreach target,$(STATICLIBS),$(call staticlib_path,$(targ
 TEST_OUTPUTS := $(foreach target,$(TESTS),$(call test_path,$(target)))
 PACKAGE_OUTPUTS := $(BIN_OUTPUTS) $(DYNLIB_OUTPUTS) $(STATICLIB_OUTPUTS)
 
+# A group selects child packages and suites. Keep the ordinary directory
+# targets in one graph so parallel groups share producers and ordering edges.
+LAZYMAKE_SUBDIRS := $(SUBDIRS)
+LAZYMAKE_CHECKDIRS := $(CHECKDIRS)
+define COMPONENT_GROUP_template
+.PHONY: package-$(1)
+package-$(1): $($(1)_SUBDIRS)
+LAZYMAKE_SUBDIRS += $(filter-out $(LAZYMAKE_SUBDIRS),$($(1)_SUBDIRS))
+LAZYMAKE_CHECKDIRS += $(filter-out $(LAZYMAKE_CHECKDIRS),$($(1)_CHECKDIRS))
+endef
+
+$(foreach group,$(COMPONENT_GROUPS),$(eval $(call COMPONENT_GROUP_template,$(group))))
+
+# A suite can be named through a symlink or a relative path. Directories
+# generated during the build may not exist yet, so fall back to abspath.
+lazymake_suite_path = $(or $(realpath $(1)),$(abspath $(1)))
+LAZYMAKE_GROUP_SUITES := $(foreach group,$(COMPONENT_GROUPS),$($(group)_CHECKDIRS))
+ifneq ($(strip $(LAZYMAKE_GROUP_SUITES)),)
+    # A group may select an entry already in the parent's CHECKDIRS.
+    LAZYMAKE_OTHER_SUITES := $(filter-out $(LAZYMAKE_GROUP_SUITES),$(CHECKDIRS))
+    LAZYMAKE_SUITE_PATHS := $(foreach dir,$(LAZYMAKE_GROUP_SUITES) $(LAZYMAKE_OTHER_SUITES),$(call lazymake_suite_path,$(dir)))
+    ifneq ($(words $(LAZYMAKE_SUITE_PATHS)),$(words $(sort $(LAZYMAKE_SUITE_PATHS))))
+        $(error a check directory is listed more than once)
+    endif
+endif
+
+PACKAGE_GROUPS := $(addprefix package-,$(COMPONENT_GROUPS))
+CHECK_GROUPS := $(foreach group,$(COMPONENT_GROUPS),$(if $($(group)_CHECKDIRS),check-$(group)))
+GROUP_GOAL_COLLISION := $(filter $(PACKAGE_GROUPS) $(CHECK_GROUPS),$(ALL_TARGETS) $(LAZYMAKE_SUBDIRS))
+ifneq ($(strip $(GROUP_GOAL_COLLISION)),)
+    $(error component group goal collides with a target: $(GROUP_GOAL_COLLISION))
+endif
+
+# A parent goal can depend on both check and check-<group> in either order.
+# Make expands each recipe before launching its sub-Make, even with -j.
+# Claim the suites here so the next recipe only launches the remaining ones.
+LAZYMAKE_STARTED_SUITES :=
+define lazymake_run_suites
+$(eval lazymake_pending := $(filter-out $(LAZYMAKE_STARTED_SUITES),$(1)))
+$(eval LAZYMAKE_STARTED_SUITES += $(lazymake_pending))
+$(if $(lazymake_pending),$(MAKE) -k $(lazymake_pending),:)
+endef
+
+# An explicit full check waits for all packages before starting any suite.
+.PHONY: $(CHECK_GROUPS)
+ifneq ($(filter check,$(MAKECMDGOALS)),)
+$(CHECK_GROUPS): check
+else
+$(CHECK_GROUPS): check-%: package-%
+	+@$(call lazymake_run_suites,$(addprefix lazymake-check-dir-,$($*_CHECKDIRS)))
+endif
+
 .PHONY: all package resources check clean distclean
 all: package $(TEST_OUTPUTS)
 
 # package means that every production artifact, resource, and component is
 # complete. Tests belong to check and never enter the package tree.
-package: $(PACKAGE_OUTPUTS) resources $(SUBDIRS)
+package: $(PACKAGE_OUTPUTS) resources $(LAZYMAKE_SUBDIRS)
 
 resources:
 ifneq ($(strip $(RESOURCES)),)
@@ -119,10 +171,12 @@ endif
 # Everything in all finishes first, so no suite races a link. The second Make
 # keeps going past a failed suite so the status reports all of them. Suites
 # overlap under -j; tests within a component stay serial and in order.
-CHECK_SUITES := lazymake-check-tests $(addprefix lazymake-check-dir-,$(CHECKDIRS))
+CHECK_SUITES := lazymake-check-tests $(addprefix lazymake-check-dir-,$(LAZYMAKE_CHECKDIRS))
 
 check: all
-ifneq ($(strip $(TESTS) $(CHECKDIRS)),)
+ifneq ($(strip $(CHECK_GROUPS)),)
+	+@$(call lazymake_run_suites,$(CHECK_SUITES))
+else ifneq ($(strip $(TESTS) $(LAZYMAKE_CHECKDIRS)),)
 	+@$(MAKE) -k lazymake-check-suites
 endif
 
@@ -134,7 +188,7 @@ lazymake-check-tests:
 	$(foreach test,$(TESTS),$(CHECK_ENV) "$(call test_path,$(test))" || status=1;) \
 	exit $$status
 
-$(addprefix lazymake-check-dir-,$(CHECKDIRS)): lazymake-check-dir-%:
+$(addprefix lazymake-check-dir-,$(LAZYMAKE_CHECKDIRS)): lazymake-check-dir-%:
 	+@$(MAKE) -C "$*" check
 
 ifeq ($(CURDIR),$(PROJECT_ROOT))
@@ -149,8 +203,8 @@ clean:
 distclean:
 	@rm -rf "$(PROJECT_ROOT)/build" "$(PROJECT_ROOT)/package"
 
-.PHONY: $(SUBDIRS)
-$(SUBDIRS):
+.PHONY: $(LAZYMAKE_SUBDIRS)
+$(LAZYMAKE_SUBDIRS):
 	+@$(MAKE) -C "$@" package
 
 # Compile one object for each target/source pair. Keeping the source extension
@@ -256,13 +310,13 @@ $(PACKAGE_OUTPUTS) $(TEST_OUTPUTS): $$(lazymake_command_changed)
 $(ALL_OBJECTS) compile-db: $$(COMPILE_PREREQUISITES)
 
 # compile-db writes this component's JSON compilation database without
-# compiling anything, then merges in the databases of SUBDIRS, CHECKDIRS, and
-# OPTIONALDIRS. Each object's entry holds the command that would build it.
+# compiling anything. It merges databases from the parent and group SUBDIRS
+# and CHECKDIRS, plus OPTIONALDIRS. Each object records its build command.
 # Clang tools reject other keys in a database, so compile_targets.json names
 # each object's target and the list that declares it.
 COMPILE_DB := $(BUILDDIR)/compile_commands.json
 COMPILE_TARGETS := $(BUILDDIR)/compile_targets.json
-COMPILE_DB_DIRS := $(SUBDIRS) $(CHECKDIRS) $(OPTIONALDIRS)
+COMPILE_DB_DIRS := $(LAZYMAKE_SUBDIRS) $(LAZYMAKE_CHECKDIRS) $(OPTIONALDIRS)
 
 # A JSON string inside a single-quoted shell word.
 lazymake_json = "$(subst ','\'',$(subst ",\",$(subst \,\\,$(1))))"

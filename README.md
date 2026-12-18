@@ -118,6 +118,32 @@ core_TARGETS := app SmokeTest
 core_STATICLIBS = $(PKGDIR)/lib/libcore.a
 ```
 
+- Component groups select child packages and test directories. A parent can
+  define a `package-<group>` goal and, for groups with checks, a
+  `check-<group>` goal. For example, `make -j4 check-editor` builds the shared
+  library and editor, then runs the editor suites. Use ordinary Make
+  prerequisites for build order.
+
+```make
+COMPONENT_GROUPS := editor viewer
+editor_SUBDIRS := lib editor
+editor_CHECKDIRS := editor/tests editor/integration
+viewer_SUBDIRS := lib viewer
+viewer_CHECKDIRS := viewer/tests
+editor viewer: lib
+
+include Makefile.inc
+```
+
+  `make -j4 check-editor check-viewer` builds `lib` once. Each suite directory
+  belongs to one group. LazyMake rejects repeated directories, including
+  relative paths and symlinks that resolve to the same directory. A parent
+  goal such as `verify: check check-editor` runs the editor suites once.
+  A selected goal visits only the named directories and their prerequisites.
+  Parent binaries, resources and local tests stay in the full build unless
+  you add them as prerequisites. The usual `package`, `check` and `compile-db`
+  goals include group directories alongside the parent's existing lists.
+
 - Checks: `make check` finishes `all`, then runs the component's `TESTS` in
   order and each `CHECKDIRS` entry, and reports every failure. `-j` overlaps
   those suites, so run without it when they cannot share a host. Tests within a
@@ -190,6 +216,7 @@ make -C examples/shared_lib
 make -C examples/mixed_sources
 make -C examples/test_suite check
 make -C examples/target_groups check
+make -C examples/component_groups check-hello
 make -C examples/external_staticlibs
 make -C examples/main_deliverable compile-db
 ```

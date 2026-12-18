@@ -14,6 +14,7 @@ temporary multi-component project to verify:
 - External static libraries refreshed from the owning component
 - Complete resources and generated package content
 - Production `SUBDIRS` and isolated `CHECKDIRS`
+- Component groups, shared producers, selective checks and full coverage
 - Aggregated test failures and test environments
 - Check order, overlapping suites, prerequisites, and build failures
 - Parallel builds, header dependencies, and incremental behavior

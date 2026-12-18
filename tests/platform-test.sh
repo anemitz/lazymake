@@ -132,6 +132,10 @@ assert_equal "$("$package/bin/mixed")" 'hello from mixed sources' 'mixed binary 
 assert_contains "$test_output" 'test suite passed' 'check runs declared tests'
 assert_contains "$group_check" 'target groups passed' 'grouped tests link their static library'
 
+component_checks=$("$MAKE" -C "$ROOT/examples/component_groups" -j4 check-hello check-mixed)
+assert_contains "$component_checks" 'hello passed' 'check-hello verifies the hello binary'
+assert_contains "$component_checks" 'mixed passed' 'check-mixed verifies the mixed binary'
+
 group_package=$(config_value "$ROOT/examples/target_groups" PKGDIR)
 [ -x "$group_package/bin/app" ] || fail 'grouped binary is packaged'
 pass 'grouped binary is packaged'
@@ -296,6 +300,97 @@ PROJECT_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 CPPFLAGS += -I$(PROJECT_ROOT) -D$(HOST_OS)
 include $(PROJECT_ROOT)/Makefile.inc
 EOF
+
+# Two selected packages share a producer. A failed producer must stop both.
+groups=$FIXTURE/components
+mkdir -p "$groups"/shared "$groups"/left "$groups"/right "$groups"/extra \
+    "$groups"/first "$groups"/second "$groups"/other
+cat >"$groups/Makefile" <<'MAKE'
+SUBDIRS := extra
+CHECKDIRS := other $(EXTRA_SUITE)
+COMPONENT_GROUPS := a b
+a_SUBDIRS := shared left
+b_SUBDIRS := shared right
+a_CHECKDIRS := first
+b_CHECKDIRS := second
+left right: shared
+verify: check check-a
+reverse: check-b check
+selected: check-a
+nested: selected check
+include ../Build.mk
+MAKE
+cat >"$groups/shared/Makefile" <<'MAKE'
+package:
+	@test -z "$(FAIL_BUILD)"
+	@echo shared >> ../events
+include ../../Build.mk
+MAKE
+for dir in left right extra; do
+    cat >"$groups/$dir/Makefile" <<'MAKE'
+package:
+	@test "$(notdir $(CURDIR))" = extra || grep -qx shared ../events
+	@echo $(notdir $(CURDIR)) >> ../events
+include ../../Build.mk
+MAKE
+done
+for dir in first second other; do
+    cat >"$groups/$dir/Makefile" <<'MAKE'
+check:
+	@echo $(notdir $(CURDIR)) >> ../events
+	@test "$(FAIL_SUITE)" != "$(notdir $(CURDIR))"
+include ../../Build.mk
+MAKE
+done
+
+events=$groups/events
+"$MAKE" -C "$groups" -j4 package-a
+assert_equal "$(cat "$events")" "$(printf 'shared\nleft')" 'a selected package skips checks and unrelated components'
+: >"$events"
+"$MAKE" -C "$groups" -j4 check-b
+assert_equal "$(cat "$events")" "$(printf 'shared\nright\nsecond')" 'group suites run after their package'
+: >"$events"
+"$MAKE" -C "$groups" -j4 check-a check-b
+assert_equal "$(sort "$events")" "$(printf 'first\nleft\nright\nsecond\nshared')" 'parallel checks build a shared component once'
+: >"$events"
+full_events=$(printf 'extra\nfirst\nleft\nother\nright\nsecond\nshared')
+for jobs in 1 4; do
+    for goals in 'check check-a' verify reverse nested; do
+        : >"$events"
+        "$MAKE" -C "$groups" -j"$jobs" $goals
+        assert_equal "$(sort "$events")" "$full_events" "$goals runs each suite once at -j$jobs"
+    done
+done
+: >"$events"
+"$MAKE" -C "$groups" -j4 selected
+assert_equal "$(cat "$events")" "$(printf 'shared\nleft\nfirst')" 'an alias can select just one group'
+: >"$events"
+if "$MAKE" -C "$groups" check-a FAIL_BUILD=yes >/dev/null 2>&1; then fail 'failed group package'; fi
+[ ! -s "$events" ] || fail 'suites ran after a package failure'
+if "$MAKE" -C "$groups" check-a FAIL_SUITE=first >/dev/null 2>&1; then fail 'failed group check'; fi
+pass 'group build and suite failures propagate'
+: >"$events"
+if "$MAKE" -C "$groups" -j4 -k reverse FAIL_SUITE=second >"$groups/log" 2>&1; then
+    fail 'a failed suite must fail the combined goal'
+fi
+assert_equal "$(sort "$events")" "$full_events" 'combined checks propagate failure and keep going once per suite'
+: >"$events"
+"$MAKE" -C "$groups" -j4 check EXTRA_SUITE=first
+assert_equal "$(sort "$events")" "$full_events" 'groups can select an existing parent suite'
+ln -s first "$groups/link"
+for repeated in first ./first first/ left/../first link ./other 'second second' 'second ./second'; do
+    if "$MAKE" -C "$groups" package "b_CHECKDIRS=$repeated" >"$groups/log" 2>&1; then
+        fail "duplicate group suite: $repeated"
+    fi
+    assert_contains "$(cat "$groups/log")" 'listed more than once' "reject duplicate suite: $repeated"
+done
+if "$MAKE" -C "$groups" package BINS=check-a >"$groups/log" 2>&1; then fail 'group goal collision'; fi
+assert_contains "$(cat "$groups/log")" 'component group goal collides' 'reject a group goal that shadows a binary'
+"$MAKE" -C "$groups" compile-db
+for dir in shared left right first second extra other; do
+    [ -s "$(config_value "$groups/$dir" COMPILE_DB)" ] || fail "compile-db skipped $dir"
+done
+pass 'compile-db visits all packages and suites'
 
 # OPTIONALDIRS also names app, which SUBDIRS already reaches.
 cat >"$FIXTURE/Makefile" <<'EOF'
