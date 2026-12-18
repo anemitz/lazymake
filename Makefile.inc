@@ -101,12 +101,47 @@ STATICLIB_OUTPUTS := $(foreach target,$(STATICLIBS),$(call staticlib_path,$(targ
 TEST_OUTPUTS := $(foreach target,$(TESTS),$(call test_path,$(target)))
 PACKAGE_OUTPUTS := $(BIN_OUTPUTS) $(DYNLIB_OUTPUTS) $(STATICLIB_OUTPUTS)
 
+# A group selects child packages and suites. Keep the ordinary directory
+# targets in one graph so parallel groups share producers and ordering edges.
+LAZYMAKE_SUBDIRS := $(SUBDIRS)
+LAZYMAKE_CHECKDIRS := $(CHECKDIRS)
+define COMPONENT_GROUP_template
+.PHONY: package-$(1)
+package-$(1): $($(1)_SUBDIRS)
+LAZYMAKE_SUBDIRS += $(filter-out $(LAZYMAKE_SUBDIRS),$($(1)_SUBDIRS))
+LAZYMAKE_CHECKDIRS += $(filter-out $(LAZYMAKE_CHECKDIRS),$($(1)_CHECKDIRS))
+endef
+
+$(foreach group,$(COMPONENT_GROUPS),$(eval $(call COMPONENT_GROUP_template,$(group))))
+
+# Separate check goals can run concurrently. Each suite needs one owner.
+LAZYMAKE_GROUP_SUITES := $(foreach group,$(COMPONENT_GROUPS),$($(group)_CHECKDIRS))
+ifneq ($(words $(LAZYMAKE_GROUP_SUITES)),$(words $(sort $(LAZYMAKE_GROUP_SUITES))))
+    $(error a check directory belongs to more than one component group)
+endif
+
+PACKAGE_GROUPS := $(addprefix package-,$(COMPONENT_GROUPS))
+CHECK_GROUPS := $(foreach group,$(COMPONENT_GROUPS),$(if $($(group)_CHECKDIRS),check-$(group)))
+GROUP_GOAL_COLLISION := $(filter $(PACKAGE_GROUPS) $(CHECK_GROUPS),$(ALL_TARGETS) $(LAZYMAKE_SUBDIRS))
+ifneq ($(strip $(GROUP_GOAL_COLLISION)),)
+    $(error component group goal collides with a target: $(GROUP_GOAL_COLLISION))
+endif
+
+# A full check already runs each suite. Avoid scheduling it a second time.
+.PHONY: $(CHECK_GROUPS)
+ifneq ($(filter check,$(MAKECMDGOALS)),)
+$(CHECK_GROUPS): check
+else
+$(CHECK_GROUPS): check-%: package-%
+	+@$(MAKE) -k $(addprefix lazymake-check-dir-,$($*_CHECKDIRS))
+endif
+
 .PHONY: all package resources check clean distclean
 all: package $(TEST_OUTPUTS)
 
 # package means that every production artifact, resource, and component is
 # complete. Tests belong to check and never enter the package tree.
-package: $(PACKAGE_OUTPUTS) resources $(SUBDIRS)
+package: $(PACKAGE_OUTPUTS) resources $(LAZYMAKE_SUBDIRS)
 
 resources:
 ifneq ($(strip $(RESOURCES)),)
@@ -119,10 +154,10 @@ endif
 # Everything in all finishes first, so no suite races a link. The second Make
 # keeps going past a failed suite so the status reports all of them. Suites
 # overlap under -j; tests within a component stay serial and in order.
-CHECK_SUITES := lazymake-check-tests $(addprefix lazymake-check-dir-,$(CHECKDIRS))
+CHECK_SUITES := lazymake-check-tests $(addprefix lazymake-check-dir-,$(LAZYMAKE_CHECKDIRS))
 
 check: all
-ifneq ($(strip $(TESTS) $(CHECKDIRS)),)
+ifneq ($(strip $(TESTS) $(LAZYMAKE_CHECKDIRS)),)
 	+@$(MAKE) -k lazymake-check-suites
 endif
 
@@ -134,7 +169,7 @@ lazymake-check-tests:
 	$(foreach test,$(TESTS),$(CHECK_ENV) "$(call test_path,$(test))" || status=1;) \
 	exit $$status
 
-$(addprefix lazymake-check-dir-,$(CHECKDIRS)): lazymake-check-dir-%:
+$(addprefix lazymake-check-dir-,$(LAZYMAKE_CHECKDIRS)): lazymake-check-dir-%:
 	+@$(MAKE) -C "$*" check
 
 ifeq ($(CURDIR),$(PROJECT_ROOT))
@@ -149,8 +184,8 @@ clean:
 distclean:
 	@rm -rf "$(PROJECT_ROOT)/build" "$(PROJECT_ROOT)/package"
 
-.PHONY: $(SUBDIRS)
-$(SUBDIRS):
+.PHONY: $(LAZYMAKE_SUBDIRS)
+$(LAZYMAKE_SUBDIRS):
 	+@$(MAKE) -C "$@" package
 
 # Compile one object for each target/source pair. Keeping the source extension
@@ -262,7 +297,7 @@ $(ALL_OBJECTS) compile-db: $$(COMPILE_PREREQUISITES)
 # each object's target and the list that declares it.
 COMPILE_DB := $(BUILDDIR)/compile_commands.json
 COMPILE_TARGETS := $(BUILDDIR)/compile_targets.json
-COMPILE_DB_DIRS := $(SUBDIRS) $(CHECKDIRS) $(OPTIONALDIRS)
+COMPILE_DB_DIRS := $(LAZYMAKE_SUBDIRS) $(LAZYMAKE_CHECKDIRS) $(OPTIONALDIRS)
 
 # A JSON string inside a single-quoted shell word.
 lazymake_json = "$(subst ','\'',$(subst ",\",$(subst \,\\,$(1))))"
