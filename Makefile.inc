@@ -114,10 +114,17 @@ endef
 
 $(foreach group,$(COMPONENT_GROUPS),$(eval $(call COMPONENT_GROUP_template,$(group))))
 
-# Separate check goals can run concurrently. Each suite needs one owner.
+# A suite can be named through a symlink or a relative path. Directories
+# generated during the build may not exist yet, so fall back to abspath.
+lazymake_suite_path = $(or $(realpath $(1)),$(abspath $(1)))
 LAZYMAKE_GROUP_SUITES := $(foreach group,$(COMPONENT_GROUPS),$($(group)_CHECKDIRS))
-ifneq ($(words $(LAZYMAKE_GROUP_SUITES)),$(words $(sort $(LAZYMAKE_GROUP_SUITES))))
-    $(error a check directory belongs to more than one component group)
+ifneq ($(strip $(LAZYMAKE_GROUP_SUITES)),)
+    # A group may select an entry already in the parent's CHECKDIRS.
+    LAZYMAKE_OTHER_SUITES := $(filter-out $(LAZYMAKE_GROUP_SUITES),$(CHECKDIRS))
+    LAZYMAKE_SUITE_PATHS := $(foreach dir,$(LAZYMAKE_GROUP_SUITES) $(LAZYMAKE_OTHER_SUITES),$(call lazymake_suite_path,$(dir)))
+    ifneq ($(words $(LAZYMAKE_SUITE_PATHS)),$(words $(sort $(LAZYMAKE_SUITE_PATHS))))
+        $(error a check directory is listed more than once)
+    endif
 endif
 
 PACKAGE_GROUPS := $(addprefix package-,$(COMPONENT_GROUPS))
@@ -127,13 +134,23 @@ ifneq ($(strip $(GROUP_GOAL_COLLISION)),)
     $(error component group goal collides with a target: $(GROUP_GOAL_COLLISION))
 endif
 
-# A full check already runs each suite. Avoid scheduling it a second time.
+# A parent goal can depend on both check and check-<group> in either order.
+# Make expands each recipe before launching its sub-Make, even with -j.
+# Claim the suites here so the next recipe only launches the remaining ones.
+LAZYMAKE_STARTED_SUITES :=
+define lazymake_run_suites
+$(eval lazymake_pending := $(filter-out $(LAZYMAKE_STARTED_SUITES),$(1)))
+$(eval LAZYMAKE_STARTED_SUITES += $(lazymake_pending))
+$(if $(lazymake_pending),$(MAKE) -k $(lazymake_pending),:)
+endef
+
+# An explicit full check waits for all packages before starting any suite.
 .PHONY: $(CHECK_GROUPS)
 ifneq ($(filter check,$(MAKECMDGOALS)),)
 $(CHECK_GROUPS): check
 else
 $(CHECK_GROUPS): check-%: package-%
-	+@$(MAKE) -k $(addprefix lazymake-check-dir-,$($*_CHECKDIRS))
+	+@$(call lazymake_run_suites,$(addprefix lazymake-check-dir-,$($*_CHECKDIRS)))
 endif
 
 .PHONY: all package resources check clean distclean
@@ -157,7 +174,9 @@ endif
 CHECK_SUITES := lazymake-check-tests $(addprefix lazymake-check-dir-,$(LAZYMAKE_CHECKDIRS))
 
 check: all
-ifneq ($(strip $(TESTS) $(LAZYMAKE_CHECKDIRS)),)
+ifneq ($(strip $(CHECK_GROUPS)),)
+	+@$(call lazymake_run_suites,$(CHECK_SUITES))
+else ifneq ($(strip $(TESTS) $(LAZYMAKE_CHECKDIRS)),)
 	+@$(MAKE) -k lazymake-check-suites
 endif
 
@@ -291,8 +310,8 @@ $(PACKAGE_OUTPUTS) $(TEST_OUTPUTS): $$(lazymake_command_changed)
 $(ALL_OBJECTS) compile-db: $$(COMPILE_PREREQUISITES)
 
 # compile-db writes this component's JSON compilation database without
-# compiling anything, then merges in the databases of SUBDIRS, CHECKDIRS, and
-# OPTIONALDIRS. Each object's entry holds the command that would build it.
+# compiling anything. It merges databases from the parent and group SUBDIRS
+# and CHECKDIRS, plus OPTIONALDIRS. Each object records its build command.
 # Clang tools reject other keys in a database, so compile_targets.json names
 # each object's target and the list that declares it.
 COMPILE_DB := $(BUILDDIR)/compile_commands.json

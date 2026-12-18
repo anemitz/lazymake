@@ -307,13 +307,17 @@ mkdir -p "$groups"/shared "$groups"/left "$groups"/right "$groups"/extra \
     "$groups"/first "$groups"/second "$groups"/other
 cat >"$groups/Makefile" <<'MAKE'
 SUBDIRS := extra
-CHECKDIRS := other
+CHECKDIRS := other $(EXTRA_SUITE)
 COMPONENT_GROUPS := a b
 a_SUBDIRS := shared left
 b_SUBDIRS := shared right
 a_CHECKDIRS := first
 b_CHECKDIRS := second
 left right: shared
+verify: check check-a
+reverse: check-b check
+selected: check-a
+nested: selected check
 include ../Build.mk
 MAKE
 cat >"$groups/shared/Makefile" <<'MAKE'
@@ -349,15 +353,37 @@ assert_equal "$(cat "$events")" "$(printf 'shared\nright\nsecond')" 'group suite
 "$MAKE" -C "$groups" -j4 check-a check-b
 assert_equal "$(sort "$events")" "$(printf 'first\nleft\nright\nsecond\nshared')" 'parallel checks build a shared component once'
 : >"$events"
-"$MAKE" -C "$groups" -j4 check check-a
-assert_equal "$(sort "$events")" "$(printf 'extra\nfirst\nleft\nother\nright\nsecond\nshared')" 'full checks include all groups once'
+full_events=$(printf 'extra\nfirst\nleft\nother\nright\nsecond\nshared')
+for jobs in 1 4; do
+    for goals in 'check check-a' verify reverse nested; do
+        : >"$events"
+        "$MAKE" -C "$groups" -j"$jobs" $goals
+        assert_equal "$(sort "$events")" "$full_events" "$goals runs each suite once at -j$jobs"
+    done
+done
+: >"$events"
+"$MAKE" -C "$groups" -j4 selected
+assert_equal "$(cat "$events")" "$(printf 'shared\nleft\nfirst')" 'an alias can select just one group'
 : >"$events"
 if "$MAKE" -C "$groups" check-a FAIL_BUILD=yes >/dev/null 2>&1; then fail 'failed group package'; fi
 [ ! -s "$events" ] || fail 'suites ran after a package failure'
 if "$MAKE" -C "$groups" check-a FAIL_SUITE=first >/dev/null 2>&1; then fail 'failed group check'; fi
 pass 'group build and suite failures propagate'
-if "$MAKE" -C "$groups" package b_CHECKDIRS=first >"$groups/log" 2>&1; then fail 'duplicate group suite'; fi
-assert_contains "$(cat "$groups/log")" 'more than one component group' 'reject a suite in two groups'
+: >"$events"
+if "$MAKE" -C "$groups" -j4 -k reverse FAIL_SUITE=second >"$groups/log" 2>&1; then
+    fail 'a failed suite must fail the combined goal'
+fi
+assert_equal "$(sort "$events")" "$full_events" 'combined checks propagate failure and keep going once per suite'
+: >"$events"
+"$MAKE" -C "$groups" -j4 check EXTRA_SUITE=first
+assert_equal "$(sort "$events")" "$full_events" 'groups can select an existing parent suite'
+ln -s first "$groups/link"
+for repeated in first ./first first/ left/../first link ./other 'second second' 'second ./second'; do
+    if "$MAKE" -C "$groups" package "b_CHECKDIRS=$repeated" >"$groups/log" 2>&1; then
+        fail "duplicate group suite: $repeated"
+    fi
+    assert_contains "$(cat "$groups/log")" 'listed more than once' "reject duplicate suite: $repeated"
+done
 if "$MAKE" -C "$groups" package BINS=check-a >"$groups/log" 2>&1; then fail 'group goal collision'; fi
 assert_contains "$(cat "$groups/log")" 'component group goal collides' 'reject a group goal that shadows a binary'
 "$MAKE" -C "$groups" compile-db

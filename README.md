@@ -136,11 +136,13 @@ include Makefile.inc
 ```
 
   `make -j4 check-editor check-viewer` builds `lib` once. Each suite directory
-  belongs to one group so parallel checks cannot run it twice. A selected
-  goal visits only the named directories and their prerequisites. Parent
-  binaries, resources and local tests stay in the full build unless you add
-  them as prerequisites. The usual `package`, `check` and `compile-db` goals
-  include group directories alongside the parent's existing lists.
+  belongs to one group. LazyMake rejects repeated directories, including
+  relative paths and symlinks that resolve to the same directory. A parent
+  goal such as `verify: check check-editor` runs the editor suites once.
+  A selected goal visits only the named directories and their prerequisites.
+  Parent binaries, resources and local tests stay in the full build unless
+  you add them as prerequisites. The usual `package`, `check` and `compile-db`
+  goals include group directories alongside the parent's existing lists.
 
 - Checks: `make check` finishes `all`, then runs the component's `TESTS` in
   order and each `CHECKDIRS` entry, and reports every failure. `-j` overlaps
